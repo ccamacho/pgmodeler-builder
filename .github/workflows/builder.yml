@@ -1,5 +1,8 @@
 name: Cross-platform build
 
+# Build -> test -> release. The test jobs run on fresh machines against the very
+# files that get published, and nothing is released unless all of them pass.
+
 on:
   workflow_dispatch:
   push:
@@ -8,65 +11,12 @@ on:
   schedule:
     - cron: '0 0 1 * *'
 
+permissions:
+  contents: read
+
 jobs:
-  create-release:
-    runs-on: ubuntu-latest
-    outputs:
-      release_id: ${{ steps.create_release.outputs.release_id }}
-      tag_name: ${{ steps.create_release.outputs.tag_name }}
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Get current timestamp
-        run: echo "timestamp=$(date -u +'%Y-%m-%d')" >> $GITHUB_ENV
-
-      - name: Fetch existing tags and get the next one
-        run: |
-          tags=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-                      "https://api.github.com/repos/${{ github.repository }}/tags" | jq -r '.[].name')
-          timestamp="${{ env.timestamp }}"
-          base_tag="v0.0.1-${timestamp}"
-          next_tag="$base_tag-0"
-
-          if [[ $tags == *"$base_tag"* ]]; then
-            max_number=$(echo "$tags" | grep "^$base_tag-" | sed -E 's/.*-([0-9]+)$/\1/' | sort -n | tail -n 1)
-            next_number=$((max_number + 1))
-            next_tag="$base_tag-$next_number"
-          fi
-
-          echo "next_tag=$next_tag" >> $GITHUB_ENV
-
-      - name: Create GitHub Release
-        id: create_release
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const response = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: process.env.next_tag,
-              name: `pgModeler build ${{ env.timestamp }}`,
-              body: `
-            ## Automated pgModeler build containing MacOS, Linux and Windows binaries.
-
-            ### Downloading
-            Download any of the pgmodeler [macos|windows|linux] binary packaged [zip|tar.gz] files, extract them, and run the pgmodeler executable file.
-
-            ### Extra files
-            Both Source code[zip|tar.gz] files have the source code of pgmodeler-builder. This repository is empty and only have the GitHub action to create the binary files.
-              `,
-              draft: true,
-              prerelease: true,
-            });
-            core.setOutput('release_id', response.data.id);
-            core.setOutput('tag_name', process.env.next_tag);
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   windows-build:
     runs-on: windows-latest
-    needs: create-release
 
     strategy:
       fail-fast: false
@@ -74,21 +24,24 @@ jobs:
         include:
           - branch: v1.2.3
             build_system: qmake
-            qt: '6.6.1'
           - branch: v2.0.0-beta
             build_system: cmake
-            qt: '6.6.1'
 
     defaults:
       run:
         shell: msys2 {0}
 
     steps:
-    - name: Checkout code
+    - name: Checkout pgModeler
       uses: actions/checkout@v4
       with:
         repository: pgmodeler/pgmodeler
         ref: ${{ matrix.branch }}
+
+    - name: Checkout the builder scripts
+      uses: actions/checkout@v4
+      with:
+        path: _builder
 
     - uses: msys2/setup-msys2@v2
       with:
@@ -103,8 +56,10 @@ jobs:
           mingw-w64-x86_64-qt6
           mingw-w64-x86_64-libxml2
 
-    - name: Set build directory
-      run: echo "BUILD_DIR=$(cygpath -m "$GITHUB_WORKSPACE/build")" >> $GITHUB_ENV
+    - name: Set build directories
+      run: |
+        echo "BUILD_DIR=$(cygpath -m "$GITHUB_WORKSPACE/build")" >> $GITHUB_ENV
+        echo "DIST_DIR=$(cygpath -m "$GITHUB_WORKSPACE/dist")" >> $GITHUB_ENV
 
     # --- qmake build (v1.x) ---
     - name: Running qmake
@@ -154,42 +109,34 @@ jobs:
       run: cmake --install $GITHUB_WORKSPACE/build-dir
 
     # --- common post-build ---
-    - name: Copy runtime libraries
-      run: |
-        for lib in libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll \
-                   libxml2-2.dll libpq.dll libiconv-2.dll libintl-8.dll \
-                   zlib1.dll liblzma-5.dll libzstd.dll \
-                   libssl-3-x64.dll libcrypto-3-x64.dll \
-                   libicudt*.dll libicuin*.dll libicuuc*.dll \
-                   libpcre2-16-0.dll libpcre2-8-0.dll \
-                   libpng16-16.dll libbz2-1.dll libharfbuzz-0.dll \
-                   libfreetype-6.dll libglib-2.0-0.dll libdouble-conversion.dll \
-                   libb2-1.dll libmd4c.dll libbrotlidec.dll libbrotlicommon.dll \
-                   libgraphite2.dll; do
-          for f in /mingw64/bin/$lib; do
-            [ -f "$f" ] && cp -n "$f" "$BUILD_DIR/" 2>/dev/null || true
-          done
-        done
-
     - name: Running windeployqt
       run: |
         cd $BUILD_DIR
         windeployqt --compiler-runtime --release pgmodeler.exe
 
+    - name: Copy runtime libraries
+      run: |
+        $GITHUB_WORKSPACE/_builder/ci/bundle_windows_dlls.sh "$BUILD_DIR"
+        # Import libraries are only needed to link against pgModeler.
+        find "$BUILD_DIR" -name '*.dll.a' -delete
+
     - name: Generate the .iss file
       run: |
-        cat <<EOF > $BUILD_DIR/pgModeler.iss
+        mkdir -p "$DIST_DIR"
+        cat <<EOF > $GITHUB_WORKSPACE/pgModeler.iss
         [Setup]
         AppName=pgModeler
         AppVersion=${{ matrix.branch }}
-        DefaultDirName={pf}\\pgModeler
+        DefaultDirName={autopf}\\pgModeler
         DefaultGroupName=pgModeler
-        OutputBaseFilename=pgmodeler_setup
+        ArchitecturesAllowed=x64compatible
+        ArchitecturesInstallIn64BitMode=x64compatible
+        OutputDir=$DIST_DIR
+        OutputBaseFilename=pgmodeler-windows-setup-${{ matrix.branch }}
         Compression=lzma
         SolidCompression=yes
 
         [Files]
-        Source: "$BUILD_DIR/pgmodeler.exe"; DestDir: "{app}"; Flags: ignoreversion
         Source: "$BUILD_DIR/*"; DestDir: "{app}"; Flags: ignoreversion createallsubdirs recursesubdirs
 
         [Icons]
@@ -197,54 +144,24 @@ jobs:
         Name: "{group}\\Uninstall pgModeler"; Filename: "{uninstallexe}"
 
         [Run]
-        Filename: "{app}\\pgmodeler.exe"; Description: "{cm:LaunchProgram,PGModeler}"; Flags: nowait postinstall skipifsilent
+        Filename: "{app}\\pgmodeler.exe"; Description: "{cm:LaunchProgram,pgModeler}"; Flags: nowait postinstall skipifsilent
         EOF
 
-    - name: Create the iscc installer
+    - name: Create the installer and the zip
       run: |
-        export ISCC_PATH="/c/Program Files (x86)/Inno Setup 6/iscc.exe"
-        "$ISCC_PATH" $BUILD_DIR/pgModeler.iss
-
-    - name: Upload the setup file as an artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: pgmodeler-windows-setup-${{ matrix.branch }}.exe
-        path: ${{ env.BUILD_DIR }}/Output/pgmodeler_setup.exe
-
-    - name: Upload the setup file to release
-      shell: bash
-      run: |
-        cp "$BUILD_DIR/Output/pgmodeler_setup.exe" \
-           "$GITHUB_WORKSPACE/pgmodeler-windows-setup-${{ matrix.branch }}.exe"
-        gh release upload "${{ needs.create-release.outputs.tag_name }}" \
-          "$GITHUB_WORKSPACE/pgmodeler-windows-setup-${{ matrix.branch }}.exe" \
-          --repo "${{ github.repository }}" --clobber
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Upload the build files as an artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: pgmodeler-windows-build-${{ matrix.branch }}.zip
-        path: ${{ env.BUILD_DIR }}
-
-    - name: Zip the build files
-      run: |
+        "/c/Program Files (x86)/Inno Setup 6/iscc.exe" "$(cygpath -m "$GITHUB_WORKSPACE/pgModeler.iss")"
         cd $GITHUB_WORKSPACE
-        zip -r pgmodeler-windows-build-${{ matrix.branch }}.zip build/*
+        zip -r "dist/pgmodeler-windows-build-${{ matrix.branch }}.zip" build
 
-    - name: Upload the build zip to release
-      shell: bash
-      run: |
-        gh release upload "${{ needs.create-release.outputs.tag_name }}" \
-          "$GITHUB_WORKSPACE/pgmodeler-windows-build-${{ matrix.branch }}.zip" \
-          --repo "${{ github.repository }}" --clobber
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Upload the packages
+      uses: actions/upload-artifact@v4
+      with:
+        name: dist-windows-${{ matrix.branch }}
+        path: dist/*
+        if-no-files-found: error
 
   linux-build:
     runs-on: ubuntu-22.04
-    needs: create-release
 
     strategy:
       fail-fast: false
@@ -258,12 +175,17 @@ jobs:
             qt: '6.6.1'
 
     steps:
-    - name: Checkout code
+    - name: Checkout pgModeler
       uses: actions/checkout@v4
       with:
         repository: pgmodeler/pgmodeler
         path: 'pgmodeler'
         ref: ${{ matrix.branch }}
+
+    - name: Checkout the builder scripts
+      uses: actions/checkout@v4
+      with:
+        path: builder
 
     - name: Installing Qt framework
       uses: jurplel/install-qt-action@v4
@@ -286,6 +208,10 @@ jobs:
         echo "INSTALL_DIR=$GITHUB_WORKSPACE/pgmodeler/AppDir/usr" >> $GITHUB_ENV
         echo "QT_ROOT=$(qmake -query QT_INSTALL_PREFIX)" >> $GITHUB_ENV
 
+    # pgModeler looks for its data files at the paths compiled in (which only
+    # exist on this machine) and then next to the executable. Everything it reads
+    # at runtime therefore has to be installed in the bin directory.
+
     # --- qmake build (v1.x) ---
     - name: Running qmake
       if: matrix.build_system == 'qmake'
@@ -296,7 +222,7 @@ jobs:
                BINDIR=$INSTALL_DIR/bin \
                PRIVATEBINDIR=$INSTALL_DIR/bin \
                PRIVATELIBDIR=$INSTALL_DIR/lib \
-               CONFDIR=$INSTALL_DIR/bin \
+               SHAREDIR=$INSTALL_DIR/bin \
                CONFIG+=release
 
     - name: Building with qmake
@@ -318,15 +244,22 @@ jobs:
         cd $GITHUB_WORKSPACE/pgmodeler
         sed -i '1s/^/#include <QApplication>\n/' libs/libgui/src/tools/modelexporthelper.cpp
 
+    # APPIMAGE_BUILD is deliberately not set: it makes pgModeler look for its
+    # files in $APPDIR, which breaks outside a mounted AppImage.
     - name: Running cmake
       if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE/pgmodeler
         cmake -B build-dir \
           -DCMAKE_BUILD_TYPE=Release \
-          -DPGM_PREFIX=$INSTALL_DIR \
           -DCMAKE_PREFIX_PATH=$QT_ROOT \
-          -DAPPIMAGE_BUILD=ON
+          -DPGM_PREFIX=$INSTALL_DIR \
+          -DPGM_PRIVATELIBDIR=$INSTALL_DIR/lib \
+          -DPGM_SHAREDIR=$INSTALL_DIR/bin \
+          -DPGM_CONFDIR=$INSTALL_DIR/bin/conf \
+          -DPGM_LANGDIR=$INSTALL_DIR/bin/lang \
+          -DPGM_SAMPLESDIR=$INSTALL_DIR/bin/samples \
+          -DPGM_SCHEMASDIR=$INSTALL_DIR/bin/schemas
 
     - name: Building with cmake
       if: matrix.build_system == 'cmake'
@@ -369,53 +302,32 @@ jobs:
         cd $GITHUB_WORKSPACE/pgmodeler
         export VERSION=$SANITIZED_VERSION
         export QMAKE=$QT_ROOT/bin/qmake
-        export LD_LIBRARY_PATH=$INSTALL_DIR/lib:$INSTALL_DIR/lib/pgmodeler:$LD_LIBRARY_PATH
+        export LD_LIBRARY_PATH=$INSTALL_DIR/lib:$LD_LIBRARY_PATH
+        # Lets pgmodeler-cli run on machines without a display.
+        export EXTRA_PLATFORM_PLUGINS=libqoffscreen.so
 
         ./linuxdeploy-x86_64.AppImage \
             --appdir AppDir \
             --executable AppDir/usr/bin/pgmodeler \
             --desktop-file pgmodeler.desktop \
             --icon-file pgmodeler.png \
+            --custom-apprun $GITHUB_WORKSPACE/builder/ci/AppRun \
             --plugin qt \
             --output appimage
 
-        mv pgModeler-*.AppImage pgModeler-$SANITIZED_VERSION-x86_64.AppImage 2>/dev/null \
-          || mv pgmodeler-*.AppImage pgModeler-$SANITIZED_VERSION-x86_64.AppImage 2>/dev/null \
-          || true
+        mkdir -p $GITHUB_WORKSPACE/dist
+        mv [pP]g[mM]odeler-*.AppImage $GITHUB_WORKSPACE/dist/pgModeler-$SANITIZED_VERSION-x86_64.AppImage
+        zip -ry $GITHUB_WORKSPACE/dist/pgmodeler-linux-build-${{ matrix.branch }}.zip AppDir/usr
 
-    - name: Upload the AppImage as an artifact
+    - name: Upload the packages
       uses: actions/upload-artifact@v4
       with:
-        name: pgModeler-${{ env.SANITIZED_VERSION }}-x86_64.AppImage
-        path: ${{ github.workspace }}/pgmodeler/pgModeler-${{ env.SANITIZED_VERSION }}-x86_64.AppImage
-
-    - name: Upload the AppImage to release
-      run: |
-        gh release upload "${{ needs.create-release.outputs.tag_name }}" \
-          "$GITHUB_WORKSPACE/pgmodeler/pgModeler-$SANITIZED_VERSION-x86_64.AppImage" \
-          --repo "${{ github.repository }}" --clobber
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Upload the build files as an artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: pgmodeler-linux-build-${{ matrix.branch }}.zip
-        path: ${{ github.workspace }}/pgmodeler/AppDir/usr
-
-    - name: Zip and upload build files to release
-      run: |
-        cd $GITHUB_WORKSPACE/pgmodeler
-        zip -r pgmodeler-linux-build-${{ matrix.branch }}.zip AppDir/usr/*
-        gh release upload "${{ needs.create-release.outputs.tag_name }}" \
-          "pgmodeler-linux-build-${{ matrix.branch }}.zip" \
-          --repo "${{ github.repository }}" --clobber
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        name: dist-linux-${{ matrix.branch }}
+        path: dist/*
+        if-no-files-found: error
 
   macos-build:
     runs-on: macos-15
-    needs: create-release
 
     strategy:
       fail-fast: false
@@ -431,7 +343,7 @@ jobs:
             pg_version: '17'
 
     steps:
-    - name: Checkout code
+    - name: Checkout pgModeler
       uses: actions/checkout@v4
       with:
         repository: pgmodeler/pgmodeler
@@ -560,8 +472,8 @@ jobs:
         mkdir -p $INSTALLATION_ROOT/Contents/Frameworks
 
         cp $PG_PREFIX/lib/libpq.5.dylib $INSTALLATION_ROOT/Contents/Frameworks/ 2>/dev/null || true
-        cp $OPENSSL_PREFIX/lib/libssl.* $INSTALLATION_ROOT/Contents/Frameworks/ 2>/dev/null || true
-        cp $OPENSSL_PREFIX/lib/libcrypto.* $INSTALLATION_ROOT/Contents/Frameworks/ 2>/dev/null || true
+        cp $OPENSSL_PREFIX/lib/libssl*.dylib $INSTALLATION_ROOT/Contents/Frameworks/
+        cp $OPENSSL_PREFIX/lib/libcrypto*.dylib $INSTALLATION_ROOT/Contents/Frameworks/
 
         cd $INSTALLATION_ROOT/Contents/Frameworks
         install_name_tool -change "@loader_path/../lib/libcrypto.3.dylib" \
@@ -571,127 +483,253 @@ jobs:
         install_name_tool -change "@loader_path/../lib/libssl.3.dylib" \
           "@loader_path/../Frameworks/libssl.3.dylib" libpq.5.dylib 2>/dev/null || true
 
+    # Every executable has to be listed, or it keeps pointing into Homebrew.
     - name: Run macdeployqt
       run: |
         $QT_ROOT/bin/macdeployqt $INSTALLATION_ROOT \
             -executable=$INSTALLATION_ROOT/Contents/MacOS/pgmodeler-ch \
-            -executable=$INSTALLATION_ROOT/Contents/MacOS/pgmodeler-cli
+            -executable=$INSTALLATION_ROOT/Contents/MacOS/pgmodeler-cli \
+            -executable=$INSTALLATION_ROOT/Contents/MacOS/pgmodeler-se
 
-    - name: Create .dmg from .app
+    - name: Create the .dmg and the zip
       run: |
-        hdiutil create -volname "pgModeler" \
-                   -srcfolder "$INSTALLATION_ROOT" \
-                   -ov -format UDZO "/tmp/pgModeler.dmg"
-
-    - name: Upload the .dmg as an artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: pgModeler-${{ env.SANITIZED_VERSION }}-arm.dmg
-        path: /tmp/pgModeler.dmg
-
-    - name: Upload the .dmg to release
-      run: |
-        cp /tmp/pgModeler.dmg "/tmp/pgModeler-$SANITIZED_VERSION-arm.dmg"
-        gh release upload "${{ needs.create-release.outputs.tag_name }}" \
-          "/tmp/pgModeler-$SANITIZED_VERSION-arm.dmg" \
-          --repo "${{ github.repository }}" --clobber
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Upload the build files as an artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: pgmodeler-macos-build-${{ matrix.branch }}.zip
-        path: ${{ github.workspace }}/pgmodeler/pgModeler.app
-
-    - name: Zip and upload build files to release
-      run: |
+        mkdir -p "$GITHUB_WORKSPACE/dist" "$RUNNER_TEMP/dmg"
+        ditto "$INSTALLATION_ROOT" "$RUNNER_TEMP/dmg/pgModeler.app"
+        ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+        hdiutil create -volname "pgModeler" -srcfolder "$RUNNER_TEMP/dmg" \
+          -ov -format UDZO "$GITHUB_WORKSPACE/dist/pgModeler-$SANITIZED_VERSION-arm.dmg"
         cd $GITHUB_WORKSPACE
-        zip -r pgmodeler-macos-build-${{ matrix.branch }}.zip pgmodeler/pgModeler.app/*
-        gh release upload "${{ needs.create-release.outputs.tag_name }}" \
-          "pgmodeler-macos-build-${{ matrix.branch }}.zip" \
-          --repo "${{ github.repository }}" --clobber
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        zip -ry "dist/pgmodeler-macos-build-${{ matrix.branch }}.zip" pgmodeler/pgModeler.app
 
-  cleanup-release:
-    runs-on: ubuntu-latest
-    if: always()
-    needs:
-      - create-release
-      - linux-build
-      - windows-build
-      - macos-build
+    - name: Upload the packages
+      uses: actions/upload-artifact@v4
+      with:
+        name: dist-macos-${{ matrix.branch }}
+        path: dist/*
+        if-no-files-found: error
+
+  windows-test:
+    runs-on: windows-latest
+    needs: windows-build
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [v1.2.3, v2.0.0-beta]
+
+    # MSYS2 is deliberately not set up here: users do not have it either.
+    defaults:
+      run:
+        shell: pwsh
+
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+    - name: Checkout the builder scripts
+      uses: actions/checkout@v4
 
-      - name: Check and Delete Release if Only Default Assets Exist
-        uses: actions/github-script@v7
+    - name: Download the packages
+      uses: actions/download-artifact@v4
+      with:
+        name: dist-windows-${{ matrix.branch }}
+        path: dist
+
+    - name: Install with the setup file and unpack the zip
+      run: |
+        $setup = "dist\pgmodeler-windows-setup-${{ matrix.branch }}.exe"
+        $install = Start-Process $setup -Wait -PassThru -ArgumentList `
+          "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$env:RUNNER_TEMP\installed"
+        if ($install.ExitCode -ne 0) { throw "installer failed with $($install.ExitCode)" }
+        Expand-Archive "dist\pgmodeler-windows-build-${{ matrix.branch }}.zip" "$env:RUNNER_TEMP\unzipped"
+
+    - name: Check the installed libraries
+      run: python ci/check_deps.py "$env:RUNNER_TEMP\installed"
+
+    - name: Test the installed application
+      if: ${{ !cancelled() }}
+      run: python ci/smoke_test.py --bindir "$env:RUNNER_TEMP\installed" --artifacts results\installed
+
+    - name: Check the zip libraries
+      if: ${{ !cancelled() }}
+      run: python ci/check_deps.py "$env:RUNNER_TEMP\unzipped\build"
+
+    - name: Test the zip
+      if: ${{ !cancelled() }}
+      run: python ci/smoke_test.py --bindir "$env:RUNNER_TEMP\unzipped\build" --artifacts results\zip
+
+    - name: Upload logs and screenshots
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: results-windows-${{ matrix.branch }}
+        path: results
+
+  linux-test:
+    runs-on: ${{ matrix.os }}
+    needs: linux-build
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [v1.2.3, v2.0.0-beta]
+        os: [ubuntu-22.04, ubuntu-24.04]
+
+    steps:
+    - name: Checkout the builder scripts
+      uses: actions/checkout@v4
+
+    - name: Download the packages
+      uses: actions/download-artifact@v4
+      with:
+        name: dist-linux-${{ matrix.branch }}
+        path: dist
+
+    # Only what any desktop installation already has, plus the test tools.
+    - name: Install desktop libraries and test tools
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y postgresql xvfb xauth x11-utils imagemagick \
+          libopengl0 libgl1 libegl1 libfontconfig1 libfreetype6 libx11-xcb1 libsm6 libice6
+
+    - name: Unpack the AppImage and the zip
+      run: |
+        appimage=$(readlink -f dist/*.AppImage)
+        chmod +x "$appimage"
+        echo "APPIMAGE_FILE=$appimage" >> $GITHUB_ENV
+        mkdir "$RUNNER_TEMP/appimage" "$RUNNER_TEMP/unzipped"
+        (cd "$RUNNER_TEMP/appimage" && "$appimage" --appimage-extract > /dev/null)
+        unzip -q "dist/pgmodeler-linux-build-${{ matrix.branch }}.zip" -d "$RUNNER_TEMP/unzipped"
+
+    - name: Check the AppImage libraries
+      run: python3 ci/check_deps.py "$RUNNER_TEMP/appimage/squashfs-root"
+
+    - name: Test the AppImage
+      if: ${{ !cancelled() }}
+      env:
+        APPIMAGE_EXTRACT_AND_RUN: '1'
+      run: |
+        xvfb-run -a python3 ci/smoke_test.py --artifacts results/appimage \
+          --bindir "$RUNNER_TEMP/appimage/squashfs-root/usr/bin" --gui "$APPIMAGE_FILE"
+
+    - name: Check the zip libraries
+      if: ${{ !cancelled() }}
+      run: python3 ci/check_deps.py "$RUNNER_TEMP/unzipped/AppDir"
+
+    - name: Test the zip
+      if: ${{ !cancelled() }}
+      run: |
+        xvfb-run -a python3 ci/smoke_test.py --artifacts results/zip \
+          --bindir "$RUNNER_TEMP/unzipped/AppDir/usr/bin"
+
+    - name: Upload logs and screenshots
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: results-${{ matrix.os }}-${{ matrix.branch }}
+        path: results
+
+  macos-test:
+    runs-on: macos-15
+    needs: macos-build
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [v1.2.3, v2.0.0-beta]
+
+    steps:
+    - name: Checkout the builder scripts
+      uses: actions/checkout@v4
+
+    - name: Download the packages
+      uses: actions/download-artifact@v4
+      with:
+        name: dist-macos-${{ matrix.branch }}
+        path: dist
+
+    - name: Install a PostgreSQL server
+      run: brew install --quiet postgresql@17
+
+    - name: Install from the .dmg and unpack the zip
+      run: |
+        hdiutil attach dist/*.dmg -nobrowse -mountpoint "$RUNNER_TEMP/volume"
+        mkdir "$RUNNER_TEMP/installed"
+        ditto "$RUNNER_TEMP/volume/pgModeler.app" "$RUNNER_TEMP/installed/pgModeler.app"
+        hdiutil detach "$RUNNER_TEMP/volume"
+        unzip -q "dist/pgmodeler-macos-build-${{ matrix.branch }}.zip" -d "$RUNNER_TEMP/unzipped"
+
+    - name: Check the installed libraries
+      run: python3 ci/check_deps.py "$RUNNER_TEMP/installed"
+
+    - name: Test the installed application
+      if: ${{ !cancelled() }}
+      run: |
+        python3 ci/smoke_test.py --artifacts results/dmg \
+          --bindir "$RUNNER_TEMP/installed/pgModeler.app/Contents/MacOS"
+
+    - name: Check the zip libraries
+      if: ${{ !cancelled() }}
+      run: python3 ci/check_deps.py "$RUNNER_TEMP/unzipped"
+
+    - name: Test the zip
+      if: ${{ !cancelled() }}
+      run: |
+        python3 ci/smoke_test.py --artifacts results/zip \
+          --bindir "$RUNNER_TEMP/unzipped/pgmodeler/pgModeler.app/Contents/MacOS"
+
+    - name: Upload logs and screenshots
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: results-macos-${{ matrix.branch }}
+        path: results
+
+  # All or nothing: one failed build or test means no release.
+  release:
+    runs-on: ubuntu-latest
+    needs: [windows-test, linux-test, macos-test]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download the tested packages
+        uses: actions/download-artifact@v4
         with:
-          script: |
-            const release_id = '${{ needs.create-release.outputs.release_id }}';
-            const tag_name = '${{ needs.create-release.outputs.tag_name }}';
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
 
-            const assetsResponse = await github.rest.repos.listReleaseAssets({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              release_id: release_id
-            });
-
-            const assets = assetsResponse.data;
-
-            console.log('Assets in the release:');
-            assets.forEach(asset => {
-              console.log(`- ${asset.name}`);
-            });
-
-            const defaultAssets = assets.filter(asset =>
-              asset.name === 'Source code (zip)' || asset.name === 'Source code (tar.gz)'
-            );
-
-            if (assets.length === defaultAssets.length) {
-              console.log(`Only default source code assets found. Deleting release with ID: ${release_id}`);
-              await github.rest.repos.deleteRelease({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                release_id: release_id
-              });
-
-              console.log(`Release deleted. Now deleting the tag: ${tag_name}`);
-
-              try {
-                await github.rest.git.getRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `tags/${tag_name}`
-                });
-                console.log(`Tag ${tag_name} exists. Proceeding to delete.`);
-                await github.rest.git.deleteRef({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  ref: `tags/${tag_name}`
-                });
-                console.log(`Release and tag ${tag_name} deleted successfully.`);
-              } catch (error) {
-                if (error.status === 404) {
-                  console.log(`Tag ${tag_name} does not exist. No action needed.`);
-                } else {
-                  console.log(`Error checking for tag existence: ${error.message}`);
-                  throw error;
-                }
-              }
-            } else {
-              console.log('Non-default assets found. This release will not be deleted.');
-              console.log('Moving the release to draft=false, prerelease=false.');
-
-              await github.rest.repos.updateRelease({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                release_id: release_id,
-                draft: false,
-                prerelease: false
-              });
-            }
+      - name: Create GitHub Release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          count=$(ls dist | wc -l)
+          if [ "$count" -ne 12 ]; then
+            echo "expected 12 packages, found $count:"; ls dist; exit 1
+          fi
+
+          date=$(date -u +'%Y-%m-%d')
+          number=0
+          while gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.0.1-$date-$number" > /dev/null 2>&1; do
+            number=$((number + 1))
+          done
+
+          cat > notes.md <<NOTES
+          ## Automated pgModeler build containing MacOS, Linux and Windows binaries.
+
+          Every file below passed the packaging and end-to-end tests of this repository.
+
+          ### Downloading
+          Download the installer for your system (.exe, .AppImage or .dmg), or one of the
+          pgmodeler-[macos|windows|linux]-build zip files, extract it and run pgmodeler.
+
+          ### Extra files
+          Both Source code[zip|tar.gz] files have the source code of pgmodeler-builder,
+          which only holds the GitHub action that creates the binary files.
+          NOTES
+
+          gh release create "v0.0.1-$date-$number" dist/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "pgModeler build $date" --notes-file notes.md

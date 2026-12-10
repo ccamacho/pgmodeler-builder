@@ -1,0 +1,5 @@
+#!/bin/sh
+# pgModeler locates its schemas and configuration relative to argv[0], so the
+# real binary has to be started with its full path (a symlinked AppRun is not enough).
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/pgmodeler" "$@"
