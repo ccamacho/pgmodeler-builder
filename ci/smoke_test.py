@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end test of a packaged pgModeler build.
 
-Covers the command line tool on every sample model, a round trip through a
-throwaway PostgreSQL server, and the startup of the graphical applications.
+Covers the command line tool on every sample model, an export to a throwaway
+PostgreSQL server, and the startup of the graphical applications. Database
+import and diff are not covered: pgModeler keeps them for its paid edition.
 On Linux run it under xvfb-run.
 """
 import argparse
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 WINDOWS = sys.platform == "win32"
 MACOS = sys.platform == "darwin"
@@ -52,7 +54,7 @@ def check_output(path, kind):
         return f"{path} was not created"
     with open(path, "rb") as handle:
         data = handle.read()
-    expected = {"sql": b"CREATE ", "png": b"\x89PNG", "svg": b"<svg", "dbm": b"<dbmodel"}[kind]
+    expected = {"sql": b"CREATE ", "png": b"\x89PNG", "svg": b"<svg", "html": b"<html", "pdf": b"%PDF", "dbm": b"<dbmodel"}[kind]
     return "" if expected in data else f"{path} does not look like a {kind} file"
 
 
@@ -79,7 +81,7 @@ def postgres_bin():
     sys.exit("PostgreSQL server binaries not found; set PGBIN")
 
 
-def database_round_trip(cli, sample, work, env):
+def database_export(cli, sample, work, env):
     pgbin, data, port = postgres_bin(), os.path.join(work, "pgdata"), str(free_port())
     pwfile = os.path.join(work, "pwfile")
     with open(pwfile, "w") as handle:
@@ -104,7 +106,6 @@ def database_round_trip(cli, sample, work, env):
 
     try:
         server = ["--host", "127.0.0.1", "--port", port, "--user", "postgres", "--passwd", PASSWORD]
-        name = "pgmodeler_smoke"
         if not cli_step("export model to the database", cli,
                         ["--export-to-dbms", "--input", sample, *server, "--initial-db", "postgres"], env):
             return
@@ -124,20 +125,6 @@ def database_round_trip(cli, sample, work, env):
         code, log = psql(name, "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN "
                                "('pg_catalog', 'information_schema')")
         report("tables were created", "" if not code and int(log.strip() or 0) > 0 else f"got: {log}")
-
-        imported = os.path.join(work, "imported.dbm")
-        if cli_step("import the database into a model", cli,
-                    ["--import-db", "--input-db", name, "--output", imported, *server], env,
-                    imported, "dbm"):
-            sql = os.path.join(work, "imported.sql")
-            cli_step("export the imported model", cli,
-                     ["--export-to-file", "--input", imported, "--output", sql], env, sql, "sql")
-
-        _, usage = run([cli, "--help"], env)
-        compare = "--compare-db" if "--compare-db" in usage else "--compare-to"
-        diff = os.path.join(work, "diff.sql")
-        cli_step("diff the model against the database", cli,
-                 ["--diff", "--input", sample, compare, name, "--save", "--output", diff, *server], env)
     finally:
         subprocess.run([tool("pg_ctl"), "-D", data, "-m", "immediate", "stop"], env=env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -234,7 +221,10 @@ def main():
     bindir = os.path.abspath(options.bindir)
     artifacts = os.path.abspath(options.artifacts)
     os.makedirs(artifacts, exist_ok=True)
-    work = tempfile.mkdtemp(prefix="pgm-")
+    # Not mkdtemp: on Windows it locks the directory to the current account, and
+    # initdb, which drops its administrator rights, can then not read it.
+    work = os.path.join(tempfile.gettempdir(), f"pgm-{uuid.uuid4().hex[:8]}")
+    os.mkdir(work)
     cli = os.path.join(bindir, "pgmodeler-cli" + EXE)
 
     env = dict(os.environ)
@@ -271,12 +261,15 @@ def main():
     gui_step("pgmodeler", [gui], env, artifacts, options.gui_seconds)
     gui_step("pgmodeler-se", [os.path.join(bindir, "pgmodeler-se" + EXE)], env, artifacts, 10)
 
-    # The CLI does not create its configuration on its own.
-    cli_step("pgmodeler-cli creates its configuration", cli, ["--create-configs"], cli_env)
+    # The CLI does not create its configuration on its own. "--missing-only" works
+    # both on an empty profile and where the GUI has already written one (Windows,
+    # macOS); "--force" fails on an empty profile.
+    cli_step("pgmodeler-cli creates its configuration", cli, ["--create-configs", "--missing-only"], cli_env)
 
     samples = sorted(glob.glob(os.path.join(bindir, "samples", "*.dbm")))
     report("sample models are shipped", "" if samples else f"none in {bindir}/samples")
 
+    _, usage = run([cli, "--help"], cli_env)
     for sample in samples:
         model = os.path.splitext(os.path.basename(sample))[0]
         for kind, mode in (("sql", "--export-to-file"), ("png", "--export-to-png"), ("svg", "--export-to-svg")):
@@ -284,9 +277,28 @@ def main():
             cli_step(f"{model}: export to {kind}", cli,
                      [mode, "--input", sample, "--output", output], cli_env, output, kind)
 
+        if "--export-to-pdf" in usage:
+            output = os.path.join(artifacts, f"{model}.pdf")
+            cli_step(f"{model}: export to pdf", cli,
+                     ["--export-to-pdf", "--input", sample, "--output", output], cli_env, output, "pdf")
+
+        dictionary = os.path.join(artifacts, f"{model}.html")
+        cli_step(f"{model}: export the data dictionary", cli,
+                 ["--export-to-dict", "--input", sample, "--output", dictionary], cli_env,
+                 dictionary, "html")
+        fixed = os.path.join(work, f"{model}.fixed.dbm")
+        cli_step(f"{model}: fix and save the model", cli,
+                 ["--fix-model", "--input", sample, "--output", fixed], cli_env, fixed, "dbm")
+        split = os.path.join(work, f"{model}.split")
+        os.makedirs(split)
+        if cli_step(f"{model}: export to separate SQL files", cli,
+                    ["--export-to-file", "--split", "--input", sample, "--output", split], cli_env):
+            report(f"{model}: separate SQL files were written",
+                   "" if glob.glob(os.path.join(split, "**", "*.sql"), recursive=True) else "none found")
+
     demo = os.path.join(bindir, "samples", "demo.dbm")
     if os.path.isfile(demo):
-        database_round_trip(cli, demo, work, cli_env)
+        database_export(cli, demo, work, cli_env)
 
     shutil.rmtree(work, ignore_errors=True)
     print(f"\n{len(failures)} failure(s): {', '.join(failures)}" if failures else "\nall checks passed")

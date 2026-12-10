@@ -21,11 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - branch: v1.2.3
-            build_system: qmake
-          - branch: v2.0.0-beta
-            build_system: cmake
+        branch: [v2.0.1]
 
     defaults:
       run:
@@ -35,7 +31,7 @@ jobs:
     - name: Checkout pgModeler
       uses: actions/checkout@v4
       with:
-        repository: pgmodeler/pgmodeler
+        repository: nullptrlabs/pgmodeler
         ref: ${{ matrix.branch }}
 
     - name: Checkout the builder scripts
@@ -45,55 +41,31 @@ jobs:
 
     - uses: msys2/setup-msys2@v2
       with:
-        msystem: MINGW64
+        # MSYS2 no longer ships PostgreSQL for the older MINGW64 environment.
+        msystem: UCRT64
         update: true
         install: >-
           zip base-devel
-          mingw-w64-x86_64-make
-          mingw-w64-x86_64-clang
-          mingw-w64-x86_64-cmake
-          mingw-w64-x86_64-postgresql
-          mingw-w64-x86_64-qt6
-          mingw-w64-x86_64-libxml2
+          mingw-w64-ucrt-x86_64-make
+          mingw-w64-ucrt-x86_64-clang
+          mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-postgresql
+          mingw-w64-ucrt-x86_64-qt6
+          mingw-w64-ucrt-x86_64-libxml2
 
     - name: Set build directories
       run: |
         echo "BUILD_DIR=$(cygpath -m "$GITHUB_WORKSPACE/build")" >> $GITHUB_ENV
         echo "DIST_DIR=$(cygpath -m "$GITHUB_WORKSPACE/dist")" >> $GITHUB_ENV
 
-    # --- qmake build (v1.x) ---
-    - name: Running qmake
-      if: matrix.build_system == 'qmake'
-      run: |
-        cd $GITHUB_WORKSPACE
-        qmake pgmodeler.pro -spec win32-clang-g++ -r \
-          PREFIX=$BUILD_DIR \
-          XML_INC=$(cygpath -m /mingw64/include/libxml2) \
-          XML_LIB=$(cygpath -m /mingw64/lib/libxml2.dll.a) \
-          PGSQL_INC=$(cygpath -m /mingw64/include) \
-          PGSQL_LIB=$(cygpath -m /mingw64/bin/libpq.dll) \
-          CONFIG+=release
-
-    - name: Building with qmake
-      if: matrix.build_system == 'qmake'
-      run: mingw32-make -j$(nproc)
-
-    - name: Installing qmake build
-      if: matrix.build_system == 'qmake'
-      run: mingw32-make install
-
-    # --- cmake build (v2.x) ---
+    # --- build ---
     - name: Patch cmake paths for CI
-      if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE
-        MSYS2_ROOT=$(cygpath -m /)
-        MSYS2_ROOT=${MSYS2_ROOT%/}
-        sed -i "s|C:/msys64|${MSYS2_ROOT}|g" BuildConfs.cmake
+        sed -i "s|C:/msys64/mingw64|$(cygpath -m $MINGW_PREFIX)|g" BuildConfs.cmake
         sed -i '1s/^/#include <QApplication>\n/' libs/libgui/src/tools/modelexporthelper.cpp
 
     - name: Running cmake
-      if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE
         cmake -B build-dir -G "MinGW Makefiles" \
@@ -101,11 +73,9 @@ jobs:
           -DPGM_PREFIX=$BUILD_DIR
 
     - name: Building with cmake
-      if: matrix.build_system == 'cmake'
       run: cmake --build $GITHUB_WORKSPACE/build-dir -j$(nproc)
 
     - name: Installing cmake build
-      if: matrix.build_system == 'cmake'
       run: cmake --install $GITHUB_WORKSPACE/build-dir
 
     # --- common post-build ---
@@ -166,19 +136,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - branch: v1.2.3
-            build_system: qmake
-            qt: '6.6.1'
-          - branch: v2.0.0-beta
-            build_system: cmake
-            qt: '6.6.1'
+        branch: [v2.0.1]
+        qt: ['6.6.1']
 
     steps:
     - name: Checkout pgModeler
       uses: actions/checkout@v4
       with:
-        repository: pgmodeler/pgmodeler
+        repository: nullptrlabs/pgmodeler
         path: 'pgmodeler'
         ref: ${{ matrix.branch }}
 
@@ -212,34 +177,8 @@ jobs:
     # exist on this machine) and then next to the executable. Everything it reads
     # at runtime therefore has to be installed in the bin directory.
 
-    # --- qmake build (v1.x) ---
-    - name: Running qmake
-      if: matrix.build_system == 'qmake'
-      run: |
-        cd $GITHUB_WORKSPACE/pgmodeler
-        qmake pgmodeler.pro \
-            -r PREFIX=$INSTALL_DIR \
-               BINDIR=$INSTALL_DIR/bin \
-               PRIVATEBINDIR=$INSTALL_DIR/bin \
-               PRIVATELIBDIR=$INSTALL_DIR/lib \
-               SHAREDIR=$INSTALL_DIR/bin \
-               CONFIG+=release
-
-    - name: Building with qmake
-      if: matrix.build_system == 'qmake'
-      run: |
-        cd $GITHUB_WORKSPACE/pgmodeler
-        make -j$(nproc)
-
-    - name: Installing qmake build
-      if: matrix.build_system == 'qmake'
-      run: |
-        cd $GITHUB_WORKSPACE/pgmodeler
-        make install
-
-    # --- cmake build (v2.x) ---
+    # --- build ---
     - name: Patch source for CI compatibility
-      if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE/pgmodeler
         sed -i '1s/^/#include <QApplication>\n/' libs/libgui/src/tools/modelexporthelper.cpp
@@ -247,7 +186,6 @@ jobs:
     # APPIMAGE_BUILD is deliberately not set: it makes pgModeler look for its
     # files in $APPDIR, which breaks outside a mounted AppImage.
     - name: Running cmake
-      if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE/pgmodeler
         cmake -B build-dir \
@@ -262,11 +200,9 @@ jobs:
           -DPGM_SCHEMASDIR=$INSTALL_DIR/bin/schemas
 
     - name: Building with cmake
-      if: matrix.build_system == 'cmake'
       run: cmake --build $GITHUB_WORKSPACE/pgmodeler/build-dir -j$(nproc)
 
     - name: Installing cmake build
-      if: matrix.build_system == 'cmake'
       run: cmake --install $GITHUB_WORKSPACE/pgmodeler/build-dir
 
     # --- common AppImage creation ---
@@ -332,21 +268,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - branch: v1.2.3
-            build_system: qmake
-            qt: '6.6.1'
-            pg_version: '15'
-          - branch: v2.0.0-beta
-            build_system: cmake
-            qt: '6.6.1'
-            pg_version: '17'
+        branch: [v2.0.1]
+        qt: ['6.6.1']
+        pg_version: ['17']
 
     steps:
     - name: Checkout pgModeler
       uses: actions/checkout@v4
       with:
-        repository: pgmodeler/pgmodeler
+        repository: nullptrlabs/pgmodeler
         path: 'pgmodeler'
         ref: ${{ matrix.branch }}
 
@@ -386,30 +316,8 @@ jobs:
         echo "QT_ROOT=$QT_ROOT" >> $GITHUB_ENV
         echo "INSTALLATION_ROOT=$INSTALLATION_ROOT" >> $GITHUB_ENV
 
-    # --- qmake build (v1.x) ---
-    - name: Running qmake
-      if: matrix.build_system == 'qmake'
-      run: |
-        export LDFLAGS="-L$PG_PREFIX/lib"
-        export CPPFLAGS="-I$PG_PREFIX/include"
-        cd $GITHUB_WORKSPACE/pgmodeler
-        qmake pgmodeler.pro -r \
-            PREFIX=$INSTALLATION_ROOT/Contents \
-            PGSQL_INC="$PG_PREFIX/include" \
-            PGSQL_LIB="$PG_PREFIX/lib/libpq.dylib" \
-            CONFIG+=release \
-            CONFIG+=sdk_no_version_check
-
-    - name: Building with qmake
-      if: matrix.build_system == 'qmake'
-      run: |
-        cd $GITHUB_WORKSPACE/pgmodeler
-        make -j$(sysctl -n hw.ncpu)
-        make install
-
-    # --- cmake build (v2.x) ---
+    # --- build ---
     - name: Patch cmake paths for CI
-      if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE/pgmodeler
         PG_INCDIR=$(pg_config --includedir)
@@ -419,16 +327,17 @@ jobs:
         sed -i '' $'1s/^/#include <QApplication>\\n/' libs/libgui/src/tools/modelexporthelper.cpp
 
     - name: Running cmake
-      if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE/pgmodeler
+        # pgModeler finds the system libxml2 inside the SDK, so the SDK path
+        # has to be set: CMake leaves it empty by default.
         cmake -B build-dir \
           -DCMAKE_BUILD_TYPE=Release \
           -DCMAKE_PREFIX_PATH=$QT_ROOT \
+          -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
           -DPGM_PREFIX=$INSTALLATION_ROOT/Contents
 
     - name: Building with cmake
-      if: matrix.build_system == 'cmake'
       run: |
         cd $GITHUB_WORKSPACE/pgmodeler
         cmake --build build-dir -j$(sysctl -n hw.ncpu)
@@ -472,8 +381,9 @@ jobs:
         mkdir -p $INSTALLATION_ROOT/Contents/Frameworks
 
         cp $PG_PREFIX/lib/libpq.5.dylib $INSTALLATION_ROOT/Contents/Frameworks/ 2>/dev/null || true
-        cp $OPENSSL_PREFIX/lib/libssl*.dylib $INSTALLATION_ROOT/Contents/Frameworks/
-        cp $OPENSSL_PREFIX/lib/libcrypto*.dylib $INSTALLATION_ROOT/Contents/Frameworks/
+        # Versioned names only: the unversioned aliases keep pointing into Homebrew.
+        cp $OPENSSL_PREFIX/lib/libssl.3.dylib $INSTALLATION_ROOT/Contents/Frameworks/
+        cp $OPENSSL_PREFIX/lib/libcrypto.3.dylib $INSTALLATION_ROOT/Contents/Frameworks/
 
         cd $INSTALLATION_ROOT/Contents/Frameworks
         install_name_tool -change "@loader_path/../lib/libcrypto.3.dylib" \
@@ -516,7 +426,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch: [v1.2.3, v2.0.0-beta]
+        branch: [v2.0.1]
 
     # MSYS2 is deliberately not set up here: users do not have it either.
     defaults:
@@ -571,7 +481,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch: [v1.2.3, v2.0.0-beta]
+        branch: [v2.0.1]
         os: [ubuntu-22.04, ubuntu-24.04]
 
     steps:
@@ -636,7 +546,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        branch: [v1.2.3, v2.0.0-beta]
+        branch: [v2.0.1]
 
     steps:
     - name: Checkout the builder scripts
@@ -706,8 +616,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           count=$(ls dist | wc -l)
-          if [ "$count" -ne 12 ]; then
-            echo "expected 12 packages, found $count:"; ls dist; exit 1
+          if [ "$count" -ne 6 ]; then
+            echo "expected 6 packages, found $count:"; ls dist; exit 1
           fi
 
           date=$(date -u +'%Y-%m-%d')

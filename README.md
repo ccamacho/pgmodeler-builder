@@ -21,21 +21,15 @@ there will be a monthly build including:
 - A .dmg file for ARM MacOS.
 - A .exe installer for Windows.
 
-The workflow builds two pgModeler versions each month:
+The workflow builds the latest stable pgModeler release, **v2.0.1**, from
+its release tag in
+[nullptrlabs/pgmodeler](https://github.com/nullptrlabs/pgmodeler).
+The free (Community) edition does not include database import or diff.
 
-- **v1.2.3** (latest stable) — built with qmake
-- **v2.0.0-beta** (latest pre-release) — built with cmake
-
-These are configured in the `matrix` sections of the
-[Windows](https://github.com/ccamacho/pgmodeler-builder/blob/main/.github/workflows/builder.yml),
-[Linux](https://github.com/ccamacho/pgmodeler-builder/blob/main/.github/workflows/builder.yml),
-and
-[MacOS](https://github.com/ccamacho/pgmodeler-builder/blob/main/.github/workflows/builder.yml)
-jobs inside `builder.yml`.
-
-For adding new versions or releases include the new ones in the
-`matrix` list of all three build jobs and all three test jobs, and update
-the package count checked by the `release` job.
+To move to a newer release, change the `branch` value in the `matrix` of all
+three build jobs and all three test jobs inside
+[`builder.yml`](.github/workflows/builder.yml). If you build more than one
+version, also update the package count checked by the `release` job.
 
 ## How the builds are tested
 
@@ -52,8 +46,9 @@ run the same builds and tests but never publish.
 - [`ci/check_deps.py`](ci/check_deps.py) fails if a package needs a library
   that it does not ship.
 - [`ci/smoke_test.py`](ci/smoke_test.py) starts `pgmodeler` and
-  `pgmodeler-se`, exports every sample model to SQL, PNG and SVG, and runs
-  an export, import and diff against a temporary PostgreSQL server.
+  `pgmodeler-se`; exports every sample model to SQL (single and split files),
+  PNG, SVG, PDF and a data dictionary; runs the model fixer; and exports a
+  model to a temporary PostgreSQL server.
 
 Logs and screenshots are attached to each workflow run as `results-*`
 artifacts. To test an extracted Linux build locally (needs `xvfb`,
