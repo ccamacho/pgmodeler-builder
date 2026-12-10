@@ -21,21 +21,22 @@ there will be a monthly build including:
 - A .dmg file for ARM MacOS.
 - A .exe installer for Windows.
 
-The workflow builds the latest stable pgModeler release, **v2.0.1**, from
-its release tag in
-[nullptrlabs/pgmodeler](https://github.com/nullptrlabs/pgmodeler).
-The free (Community) edition does not include database import or diff.
+The workflow builds the **three newest pgModeler releases** (2.x or later,
+pre-releases included) from their tags in
+[nullptrlabs/pgmodeler](https://github.com/nullptrlabs/pgmodeler). The list
+is looked up on every run, so new releases are picked up without any change
+here. To build more or fewer, change `COUNT` in the `versions` job of
+[`builder.yml`](.github/workflows/builder.yml).
 
-To move to a newer release, change the `branch` value in the `matrix` of all
-three build jobs and all three test jobs inside
-[`builder.yml`](.github/workflows/builder.yml). If you build more than one
-version, also update the package count checked by the `release` job.
+The free (Community) edition does not include database import or diff.
 
 ## How the builds are tested
 
 Each package is tested on a fresh runner, separate from the one that built
-it, and a release is published only when every test passes. Pull requests
-run the same builds and tests but never publish.
+it. A pgModeler version is released only when it passes on every platform;
+a version that fails is left out and named in the release notes, and the
+others are still published. Pull requests run the same builds and tests but
+never publish.
 
 | Platform | Tested on | Packages |
 | --- | --- | --- |

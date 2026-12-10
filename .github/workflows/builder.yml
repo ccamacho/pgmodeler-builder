@@ -1,7 +1,8 @@
 name: Cross-platform build
 
-# Build -> test -> release. The test jobs run on fresh machines against the very
-# files that get published, and nothing is released unless all of them pass.
+# Build -> test -> release the newest pgModeler releases. The test jobs run on
+# fresh machines against the very files that get published, and a pgModeler
+# version is released only if all of its tests pass on every platform.
 
 on:
   workflow_dispatch:
@@ -15,13 +16,36 @@ permissions:
   contents: read
 
 jobs:
+  # The newest upstream releases, pre-releases included. 1.x is left out: it
+  # needs a different build system.
+  versions:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - name: Find the latest pgModeler releases
+        id: list
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COUNT: 3
+        run: |
+          list=$(gh api "repos/nullptrlabs/pgmodeler/releases?per_page=50" | jq -c --argjson count "$COUNT" '
+            [.[] | select(.draft | not) | select(.tag_name | test("^v([2-9]|[1-9][0-9]+)\\."))]
+            | sort_by(.published_at) | reverse | .[:$count] | map(.tag_name)')
+          if [ "$list" = "[]" ]; then
+            echo "no pgModeler releases found"; exit 1
+          fi
+          echo "Building $list"
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
   windows-build:
     runs-on: windows-latest
+    needs: versions
 
     strategy:
       fail-fast: false
       matrix:
-        branch: [v2.0.1]
+        branch: ${{ fromJSON(needs.versions.outputs.list) }}
 
     defaults:
       run:
@@ -132,11 +156,12 @@ jobs:
 
   linux-build:
     runs-on: ubuntu-22.04
+    needs: versions
 
     strategy:
       fail-fast: false
       matrix:
-        branch: [v2.0.1]
+        branch: ${{ fromJSON(needs.versions.outputs.list) }}
         qt: ['6.6.1']
 
     steps:
@@ -264,11 +289,12 @@ jobs:
 
   macos-build:
     runs-on: macos-15
+    needs: versions
 
     strategy:
       fail-fast: false
       matrix:
-        branch: [v2.0.1]
+        branch: ${{ fromJSON(needs.versions.outputs.list) }}
         qt: ['6.6.1']
         pg_version: ['17']
 
@@ -405,14 +431,17 @@ jobs:
         if-no-files-found: error
 
   windows-test:
+    # The release job selects the results of a version by this name.
+    name: test ${{ matrix.branch }} on windows
     runs-on: windows-latest
-    needs: windows-build
+    needs: [versions, windows-build]
+    if: ${{ !cancelled() && needs.versions.result == 'success' }}
     timeout-minutes: 30
 
     strategy:
       fail-fast: false
       matrix:
-        branch: [v2.0.1]
+        branch: ${{ fromJSON(needs.versions.outputs.list) }}
 
     # MSYS2 is deliberately not set up here: users do not have it either.
     defaults:
@@ -460,14 +489,17 @@ jobs:
         path: results
 
   linux-test:
+    # The release job selects the results of a version by this name.
+    name: test ${{ matrix.branch }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    needs: linux-build
+    needs: [versions, linux-build]
+    if: ${{ !cancelled() && needs.versions.result == 'success' }}
     timeout-minutes: 30
 
     strategy:
       fail-fast: false
       matrix:
-        branch: [v2.0.1]
+        branch: ${{ fromJSON(needs.versions.outputs.list) }}
         os: [ubuntu-22.04, ubuntu-24.04]
 
     steps:
@@ -525,14 +557,17 @@ jobs:
         path: results
 
   macos-test:
+    # The release job selects the results of a version by this name.
+    name: test ${{ matrix.branch }} on macos
     runs-on: macos-15
-    needs: macos-build
+    needs: [versions, macos-build]
+    if: ${{ !cancelled() && needs.versions.result == 'success' }}
     timeout-minutes: 30
 
     strategy:
       fail-fast: false
       matrix:
-        branch: [v2.0.1]
+        branch: ${{ fromJSON(needs.versions.outputs.list) }}
 
     steps:
     - name: Checkout the builder scripts
@@ -581,29 +616,54 @@ jobs:
         name: results-macos-${{ matrix.branch }}
         path: results
 
-  # All or nothing: one failed build or test means no release.
+  # Each version is all or nothing: one failed build or test and it is left out,
+  # without holding back the other versions.
   release:
     runs-on: ubuntu-latest
-    needs: [windows-test, linux-test, macos-test]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [versions, windows-test, linux-test, macos-test]
+    if: >-
+      !cancelled() && needs.versions.result == 'success' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     permissions:
+      actions: read
       contents: write
 
     steps:
-      - name: Download the tested packages
+      - name: Download the packages
         uses: actions/download-artifact@v4
         with:
           pattern: dist-*
-          merge-multiple: true
           path: dist
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSIONS: ${{ needs.versions.outputs.list }}
         run: |
-          count=$(ls dist | wc -l)
-          if [ "$count" -ne 6 ]; then
-            echo "expected 6 packages, found $count:"; ls dist; exit 1
+          # Matrix jobs have no per-version result, so ask for each job's.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | [.name, .conclusion] | @tsv' > jobs.tsv
+
+          mkdir release
+          included=() skipped=()
+          for version in $(echo "$VERSIONS" | jq -r '.[]'); do
+            # Windows, two Ubuntu releases and MacOS.
+            passed=$(awk -F'\t' -v prefix="test $version on " \
+              'index($1, prefix) == 1 && $2 == "success"' jobs.tsv | wc -l)
+            files=$(find dist -path "dist/dist-*-$version/*" -type f)
+            count=$(echo -n "$files" | grep -c '' || true)
+            echo "$version: $passed/4 tests passed, $count/6 packages"
+            if [ "$passed" -eq 4 ] && [ "$count" -eq 6 ]; then
+              cp $files release/
+              included+=("$version")
+            else
+              skipped+=("$version")
+              echo "::warning::pgModeler $version is not part of this release"
+            fi
+          done
+
+          if [ ${#included[@]} -eq 0 ]; then
+            echo "no version passed, nothing to release"; exit 1
           fi
 
           date=$(date -u +'%Y-%m-%d')
@@ -614,6 +674,8 @@ jobs:
 
           cat > notes.md <<NOTES
           ## Automated pgModeler build containing MacOS, Linux and Windows binaries.
+
+          pgModeler versions in this release: ${included[*]}
 
           Every file below passed the packaging and end-to-end tests of this repository.
 
@@ -626,6 +688,10 @@ jobs:
           which only holds the GitHub action that creates the binary files.
           NOTES
 
-          gh release create "v0.0.1-$date-$number" dist/* \
+          if [ ${#skipped[@]} -gt 0 ]; then
+            printf '\nNot included because a build or test failed: %s\n' "${skipped[*]}" >> notes.md
+          fi
+
+          gh release create "v0.0.1-$date-$number" release/* \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "pgModeler build $date" --notes-file notes.md
